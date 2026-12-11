@@ -20,7 +20,7 @@ import io
 import re
 import uuid
 from contextlib import suppress
-from itertools import groupby
+from itertools import groupby, product
 
 import pandas as pd
 from flask import Flask, request, render_template_string, send_file, abort
@@ -429,8 +429,14 @@ def build_excel(rollup: pd.DataFrame, raw: pd.DataFrame,
     ws_sum = wb.active
     ws_sum.title = "Summary"
 
+    # INT/POS column: the type each row's account (algo + user) was counted as in
+    # this report, i.e. which "Algo<n> INT" / "Algo<n> POS" sheet its MTM lands in.
+    acct_types = ({} if rollup.empty else
+                  dict(zip(zip(rollup["Algo"], rollup["UserID"]), rollup["Type"])))
+
     ws_data = wb.create_sheet("Data")
-    ws_data.append(["Date", "Algo", "Alias", "UserID", "Allocation", "MTM_all", "DTE", "Cycle"])
+    ws_data.append(["Date", "Algo", "Alias", "UserID", "Allocation", "MTM_all", "DTE", "Cycle",
+                    "INT/POS"])
     sub = raw.reindex(columns=["date", "algo", "alias", "user_id", "allocation",
                                "mtm_all", "dte", "cycle"])
     for row in sub.itertuples(index=False):
@@ -438,7 +444,8 @@ def build_excel(rollup: pd.DataFrame, raw: pd.DataFrame,
         d = d.to_pydatetime() if pd.notna(d) else None
         ws_data.append([d, _cell_val(row.algo), _cell_val(row.alias), _cell_val(row.user_id),
                         _cell_val(row.allocation), _cell_val(row.mtm_all),
-                        _cell_val(row.dte), _cell_val(row.cycle)])
+                        _cell_val(row.dte), _cell_val(row.cycle),
+                        acct_types.get((row.algo, row.user_id))])
     data_last = len(sub) + 1
     for r in range(2, data_last + 1):
         ws_data.cell(r, 1).number_format = "yyyy-mm-dd"
@@ -446,8 +453,9 @@ def build_excel(rollup: pd.DataFrame, raw: pd.DataFrame,
         ws_data.cell(r, 6).number_format = MONEY_FMT
         ws_data.cell(r, 7).alignment = CENTER
         ws_data.cell(r, 8).alignment = CENTER
-    _style_header(ws_data, 8)
-    for col, w in zip("ABCDEFGH", (13, 10, 22, 12, 16, 16, 14, 16)):
+        ws_data.cell(r, 9).alignment = CENTER
+    _style_header(ws_data, 9)
+    for col, w in zip("ABCDEFGHI", (13, 10, 22, 12, 16, 16, 14, 16, 10)):
         ws_data.column_dimensions[col].width = w
 
     algo_rng = f"Data!$B$2:$B${data_last}"
@@ -589,12 +597,11 @@ def build_excel(rollup: pd.DataFrame, raw: pd.DataFrame,
         ws_sum.cell(r, 6, f'=IF(D{r}=0,"",E{r}/D{r}*100)')
         grand_last = r
 
-        for rr in range(int_row, grand_last + 1):
-            for c in range(1, 7):
-                cell = ws_sum.cell(rr, c)
-                cell.fill = GRAND_FILL
-                cell.font = TOTAL_FONT
-                cell.border = TOTAL_TOP
+        for rr, c in product(range(int_row, grand_last + 1), range(1, 7)):
+            cell = ws_sum.cell(rr, c)
+            cell.fill = GRAND_FILL
+            cell.font = TOTAL_FONT
+            cell.border = TOTAL_TOP
         for rr in range(2, grand_last + 1):
             ws_sum.cell(rr, 3).number_format = "#,##0"
             ws_sum.cell(rr, 4).number_format = MONEY_FMT

@@ -211,6 +211,16 @@ Neeche wali TOTAL row mein **sirf MTM jodte hain**, AUM nahi — kyunki AUM har 
 
 **Excel ke baare mein:** Summary aur Algo sheets mein numbers formula hain jo "Data" sheet se aate hain — Data sheet mein allocation/MTM badloge to yeh update ho jaayenge. Month aur Bucket sheet fixed numbers hain.
 
+**Data sheet ka INT/POS column:** Cycle ke baad wala column batata hai ki us row ko report mein **kya maana gaya** — POS ya INT. Yeh account (user + algo) ka final type hai, yaani us row ka MTM "Algo1 POS" sheet mein gaya ya "Algo1 INT" mein. Isliye Data sheet mein INT/POS se filter karke MTM jodoge to bilkul report ke INT/POS total jitna aayega.
+
+```
+User A, Algo 1:  20-Nov 1dte, 23-Nov 0dte  → account POS → dono rows "POS"
+User I, Algo 1:  23-Nov 0dte (sirf intraday) → account INT → "INT"
+AM022, Algo 1:   koi bhi din                → hamesha INT → "INT"
+```
+
+Dhyan do: yeh **account** ka type hai, poori date range ka. Agar account POS hai to uski har row "POS" likhegi — us din ki intraday rows bhi, kyunki report mein unka MTM bhi POS mein hi juda hai.
+
 ---
 
 ## 12. Dhyan rakhne wali baatein

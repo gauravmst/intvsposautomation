@@ -109,6 +109,24 @@ def test_am022_is_always_int_and_never_repriced():
     assert set(ru.loc[ru["UserID"] == "AM022", "Type"]) == {"INT"}
 
 
+def test_excel_data_sheet_has_int_pos_column_per_row():
+    import io
+    from openpyxl import load_workbook
+
+    df = _df([
+        ("2026-11-20", 1, "A", 100, 10, "1DTE"),
+        ("2026-11-23", 1, "A", 250, 10, "0DTE"),
+        ("2026-11-23", 1, "I", 50, 5, "0DTE"),
+        ("2026-11-23", 1, "AM022", 70, 5, "0DTE"),
+    ])
+    pos = {"A": {dt.date(2026, 11, 20)}, "AM022": {dt.date(2026, 11, 23)}}
+    out, _ = mtm.apply_final_allocation(df, pos)
+    wb = load_workbook(io.BytesIO(mtm.build_excel(mtm.build_account_rollup(out, pos), out, pos)))
+    rows = list(wb["Data"].values)
+    assert rows[0][-2:] == ("Cycle", "INT/POS")
+    assert {(r[3], r[-1]) for r in rows[1:]} == {("A", "POS"), ("I", "INT"), ("AM022", "INT")}
+
+
 def test_month_end_cycle_gets_label_and_stays_pos_next_month():
     df = _df([
         ("2026-09-30", 8, "A", 200, -60, "1DTE"),
