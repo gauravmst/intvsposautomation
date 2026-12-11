@@ -8,6 +8,7 @@ A small web app that:
   3. Classifies every account (alias, per algo) as INT or POS based on DTE behaviour:
         - only 0DTE across the whole range           -> INT (intraday)
         - any non-zero DTE (1DTE, 4DTE, 1DTE_3DTE ...) -> POS (positional)
+     Algos 19, 27 and 29 are always POS.
   4. Shows a Summary + per-algo/type tables on the page, and offers an Excel
      download with one sheet per "Algo<n> INT" / "Algo<n> POS" plus a Summary sheet.
   5. Filtering system with search boxes for User ID, Broker, Algo, and Server.
@@ -52,6 +53,15 @@ def normalize_target_user_id(value):
         return "04101961"
 
     return normalized
+
+
+# These algos are always positional, whatever the positional file or DTE says.
+ALWAYS_POS_ALGOS = {"19", "27", "29"}
+
+
+def is_pos_algo(algo) -> bool:
+    """True for an algo in ALWAYS_POS_ALGOS (19, 19.0 and "19" all match)."""
+    return str(algo).strip().removesuffix(".0") in ALWAYS_POS_ALGOS
 
 
 def classify_type(dte_series: pd.Series) -> str:
@@ -100,8 +110,9 @@ def apply_final_allocation(df: pd.DataFrame, pos_map: dict | None) -> tuple[pd.D
     A cycle is one user + algo + expiry: NF runs 4DTE -> 1DTE -> 0DTE, SX runs
     1DTE -> 0DTE.  A leg's expiry is ``date + DTE`` (Fri 4DTE and Mon 1DTE both land
     on Tuesday; Wed 1DTE lands on Thursday), so NF and SX cycles never mix, even for
-    a user stopped out before 0DTE.  A cycle is positional when the positional file
-    lists the user on any of its dates; everyone else keeps their allocation.
+    a user stopped out before 0DTE.  A cycle is positional when its algo is in
+    ALWAYS_POS_ALGOS or the positional file lists the user on any of its dates;
+    everyone else keeps their allocation.
 
     Adds two columns:
       * ``cycle``     -- "ddmmyy-ddmmyy" (first leg date - expiry), e.g. 300926-011026
@@ -126,8 +137,8 @@ def apply_final_allocation(df: pd.DataFrame, pos_map: dict | None) -> tuple[pd.D
         "is0": stage == 0,
         "alloc": df["allocation"],
     }, index=df.index)
-    work["pos"] = [pd.notna(d) and d.date() in pos_map.get(u, ())
-                   for d, u in zip(work["date"], work["uid"])]
+    work["pos"] = [is_pos_algo(a) or (pd.notna(d) and d.date() in pos_map.get(u, ()))
+                   for a, d, u in zip(work["algo"], work["date"], work["uid"])]
     work = work[stage.notna() & day.notna()]
 
     keys = ["algo", "uid", "exp"]
@@ -181,7 +192,7 @@ def load_csv(file_bytes: bytes) -> pd.DataFrame:
 def build_account_rollup(df: pd.DataFrame, pos_map: dict | None = None) -> pd.DataFrame:
     """One row per (algo, user_id): classification + aggregated numbers.
 
-    With ``pos_map`` (from load_positional_file) an account is POS when its user
+    Algos in ALWAYS_POS_ALGOS are POS.  For the others, with ``pos_map`` (from load_positional_file) an account is POS when its user
     id appears in the positional file on any date it traded in ``df``; otherwise
     INT.  Without it, the DTE-based classify_type rule is used.
     """
@@ -197,7 +208,9 @@ def build_account_rollup(df: pd.DataFrame, pos_map: dict | None = None) -> pd.Da
     user_days = (df_sorted.dropna(subset=["date"])
                  .groupby("user_id")["date"].nunique().to_dict())
     for (algo, uid), g in df_sorted.groupby(["algo", "user_id"], sort=False):
-        if pos_map is None:
+        if is_pos_algo(algo):
+            acct_type = "POS"
+        elif pos_map is None:
             acct_type = classify_type(g["dte"])
         else:
             pos_dates = pos_map.get(uid_key(uid), set())
