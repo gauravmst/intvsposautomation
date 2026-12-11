@@ -19,10 +19,11 @@ import html as html_lib
 import io
 import re
 import uuid
+from contextlib import suppress
 from itertools import groupby
 
 import pandas as pd
-from flask import Flask, request, render_template_string, send_file, abort, jsonify
+from flask import Flask, request, render_template_string, send_file, abort
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.formatting.rule import CellIsRule
@@ -41,18 +42,17 @@ def dte_numbers(value) -> list[int]:
         return []
     return [int(n) for n in DTE_NUM_RE.findall(str(value))]
 
-#special jo acc 0 se start hote h 
+# Special accounts whose user_id starts with 0 (the leading zero can get lost).
+_CANONICAL_USER_IDS = {
+    "06954037": "06954037", "6954037": "06954037",
+    "04101961": "04101961", "4101961": "04101961",
+}
+
+
 def normalize_target_user_id(value):
     """Collapse known leading-zero variants of a user_id onto one canonical form."""
     normalized = str(value).strip()
-
-    if normalized in {"06954037", "6954037"}:
-        return "06954037"
-
-    if normalized in {"04101961", "4101961"}:
-        return "04101961"
-
-    return normalized
+    return _CANONICAL_USER_IDS.get(normalized, normalized)
 
 
 # These algos are always positional, whatever the positional file or DTE says.
@@ -75,9 +75,7 @@ def classify_type(dte_series: pd.Series) -> str:
 
 def uid_key(value) -> str:
     """Canonical string form of a user id so CSV and Excel ids compare equal."""
-    s = str(value).strip()
-    if s.endswith(".0"):
-        s = s[:-2]
+    s = str(value).strip().removesuffix(".0")
     return normalize_target_user_id(s)
 
 
@@ -279,7 +277,7 @@ def build_summary(rollup: pd.DataFrame) -> pd.DataFrame:
 
 
 def safe_sheet_name(name: str) -> str:
-    name = re.sub(r"[\[\]\:\*\?\/\\]", "_", str(name))
+    name = re.sub(r"[\[\]\:\*\?\/\\]", "_", name)
     return name[:31]
 
 
@@ -319,11 +317,9 @@ def _cell_val(v):
     """Clean a pandas value for openpyxl."""
     if v is None:
         return None
-    try:
+    with suppress(TypeError, ValueError):
         if pd.isna(v):
             return None
-    except (TypeError, ValueError):
-        pass
     if hasattr(v, "item"):
         try:
             return v.item()
@@ -405,13 +401,13 @@ def build_excel(rollup: pd.DataFrame, raw: pd.DataFrame,
     _style_header(ws_users, 2)
     ws_users.column_dimensions["A"].width = 16
     ws_users.column_dimensions["B"].width = 14
-    days_lookup = "Users!$A:$B"
 
-    headers = ["Alias", "UserID", "AUM", "Weighted AUM", "Total MTM", "MTM%",
-               "Avg MTM%", "Below Avg", "Trading Days", "Broker", "Server"]
     summary_rows = []
 
     if not rollup.empty:
+        headers = ["Alias", "UserID", "AUM", "Weighted AUM", "Total MTM", "MTM%",
+                   "Avg MTM%", "Below Avg", "Trading Days", "Broker", "Server"]
+        days_lookup = "Users!$A:$B"
         for (algo, acct_type), g in rollup.groupby(["Algo", "Type"], sort=True):
             sheet = safe_sheet_name(f"Algo{algo} {acct_type}")
             ws = wb.create_sheet(sheet)
@@ -478,7 +474,7 @@ def build_excel(rollup: pd.DataFrame, raw: pd.DataFrame,
         light_fill = PatternFill("solid", fgColor=light)
         mid_fill = PatternFill("solid", fgColor=mid)
         block_start = r
-        for _algo, acct_type, count, sheet, tr in items:
+        for _, acct_type, count, sheet, tr in items:
             ws_sum.cell(r, 1, _cell_val(algo))
             ws_sum.cell(r, 2, acct_type)
             ws_sum.cell(r, 3, count)
@@ -575,10 +571,7 @@ _POS_CACHE: dict[str, tuple[str, dict]] = {}  # token -> (file name, {user_id: {
 
 
 def _skey(x) -> str:
-    s = str(x).strip()
-    if s.endswith(".0"):
-        s = s[:-2]
-    return s
+    return str(x).strip().removesuffix(".0")
 
 
 def _unique_options(df: pd.DataFrame, col: str) -> list[str]:
@@ -1281,19 +1274,13 @@ ALGO8_EVEN_LABEL = "EVEN (2,4,6,8 CR)"
 
 def _std_bucket_label(aum: float) -> str:
     """Map an account's AUM to the nearest 25L rung of the fixed ladder."""
-    rounded = int(round(aum / STD_STEP)) * STD_STEP
-    if rounded < STD_STEP:
-        rounded = STD_STEP
-    if rounded > STD_MAX:
-        return OVERFLOW_LABEL
-    return STD_BUCKET_VALUES[rounded]
+    rounded = max(int(round(aum / STD_STEP)) * STD_STEP, STD_STEP)
+    return OVERFLOW_LABEL if rounded > STD_MAX else STD_BUCKET_VALUES[rounded]
 
 
 def _algo8_bucket_label(aum: float) -> str:
     """Algo 8: nearest crore, then odd vs even crore grouping."""
-    cr = int(round(aum / 10_000_000))
-    if cr < 1:
-        cr = 1
+    cr = max(int(round(aum / 10_000_000)), 1)
     return ALGO8_ODD_LABEL if cr % 2 == 1 else ALGO8_EVEN_LABEL
 
 
@@ -1354,19 +1341,21 @@ def _alloc_report_html(rep) -> str:
     if not rep:
         return ""
     std_labels = rep["std_labels"]
-    out = ['<div class="alloc-report">']
-    out.append('<p class="section-title">Allocation × MTM% analysis '
-               '<span class="alloc-note">— AUM-weighted MTM% per allocation bucket</span></p>')
+    out = [
+        '<div class="alloc-report">',
+        '<p class="section-title">Allocation × MTM% analysis '
+        '<span class="alloc-note">— AUM-weighted MTM% per allocation bucket</span></p>',
+    ]
 
     for typ in rep["types"]:
         badge = "int" if typ == "INT" else "pos"
-        out.append(f'<div class="alloc-type"><span class="badge {badge}">{typ}</span></div>')
-
-        # Standard ladder table (all algos except 8).
-        out.append('<div class="alloc-scroll"><table class="alloc-tbl"><thead><tr>'
-                   '<th>Algo</th>')
-        for lbl in std_labels:
-            out.append(f"<th>{html_lib.escape(lbl)}</th>")
+        # Badge, then the standard ladder table header (all algos except 8).
+        out.extend([
+            f'<div class="alloc-type"><span class="badge {badge}">{typ}</span></div>',
+            '<div class="alloc-scroll"><table class="alloc-tbl"><thead><tr>'
+            '<th>Algo</th>',
+        ])
+        out.extend(f"<th>{html_lib.escape(lbl)}</th>" for lbl in std_labels)
         out.append('<th>All</th></tr></thead><tbody>')
 
         any_std = False
@@ -1378,8 +1367,7 @@ def _alloc_report_html(rep) -> str:
             out.append(f"<tr><td>Algo {html_lib.escape(str(algo))}</td>")
             tm = ta = 0.0
             for lbl in std_labels:
-                pair = cell.get(lbl)
-                if pair:
+                if pair := cell.get(lbl):
                     out.append(f"<td>{_wpct_cell(pair[0], pair[1])}</td>")
                     tm += pair[0]
                     ta += pair[1]
@@ -1392,22 +1380,23 @@ def _alloc_report_html(rep) -> str:
         out.append("</tbody></table></div>")
 
         # Algo 8 crore-split table.
-        a8 = rep["algo8"].get(typ)
-        if a8:
+        if a8 := rep["algo8"].get(typ):
             odd = a8.get(ALGO8_ODD_LABEL)
             even = a8.get(ALGO8_EVEN_LABEL)
             om, oa = (odd[0], odd[1]) if odd else (0.0, 0.0)
             em, ea = (even[0], even[1]) if even else (0.0, 0.0)
-            out.append('<div class="alloc-sub">Algo 8 — crore split</div>')
-            out.append('<div class="alloc-scroll"><table class="alloc-tbl"><thead><tr>'
-                       '<th>Algo</th>'
-                       '<th>ODD ALLOCATION<br><span class="alloc-note">3, 5, 7, 9 CR</span></th>'
-                       '<th>EVEN ALLOCATION<br><span class="alloc-note">2, 4, 6, 8 CR</span></th>'
-                       '<th>All</th></tr></thead><tbody><tr><td>Algo 8</td>')
-            out.append(f"<td>{_wpct_cell(om, oa) if odd else ''}</td>")
-            out.append(f"<td>{_wpct_cell(em, ea) if even else ''}</td>")
-            out.append(f'<td class="allcol">{_wpct_cell(om + em, oa + ea)}</td>')
-            out.append('</tr></tbody></table></div>')
+            out.extend([
+                '<div class="alloc-sub">Algo 8 — crore split</div>',
+                '<div class="alloc-scroll"><table class="alloc-tbl"><thead><tr>'
+                '<th>Algo</th>'
+                '<th>ODD ALLOCATION<br><span class="alloc-note">3, 5, 7, 9 CR</span></th>'
+                '<th>EVEN ALLOCATION<br><span class="alloc-note">2, 4, 6, 8 CR</span></th>'
+                '<th>All</th></tr></thead><tbody><tr><td>Algo 8</td>',
+                f"<td>{_wpct_cell(om, oa) if odd else ''}</td>",
+                f"<td>{_wpct_cell(em, ea) if even else ''}</td>",
+                f'<td class="allcol">{_wpct_cell(om + em, oa + ea)}</td>',
+                '</tr></tbody></table></div>',
+            ])
 
     out.append("</div>")
     return "".join(out)
@@ -1464,8 +1453,7 @@ def write_alloc_sheet(ws, rep):
             ws.cell(row, 1, f"Algo {algo}")
             tm = ta = 0.0
             for i, lbl in enumerate(std_labels):
-                pair = cell.get(lbl)
-                if pair:
+                if pair := cell.get(lbl):
                     _put_pct(ws, row, 2 + i, pair[0], pair[1])
                     tm += pair[0]
                     ta += pair[1]
@@ -1473,8 +1461,7 @@ def write_alloc_sheet(ws, rep):
             ws.cell(row, 2 + len(std_labels)).font = TOTAL_FONT
             row += 1
 
-        a8 = rep["algo8"].get(typ)
-        if a8:
+        if a8 := rep["algo8"].get(typ):
             ws.cell(row, 1, "Algo 8 — crore split").font = TOTAL_FONT
             row += 1
             for c, h in enumerate(["Algo", ALGO8_ODD_LABEL, ALGO8_EVEN_LABEL, "All"], 1):
@@ -1533,7 +1520,7 @@ def _scope_rollups(rollup: pd.DataFrame):
 def _scope_raw(df_range: pd.DataFrame, scoped_rollup: pd.DataFrame) -> pd.DataFrame:
     """Slice raw rows down to the accounts present in a scoped rollup."""
     if scoped_rollup is None or scoped_rollup.empty:
-        return df_range.iloc[0:0]
+        return df_range.iloc[:0]
     ids = set(zip(scoped_rollup["Algo"].tolist(), scoped_rollup["UserID"].tolist()))
     pairs = zip(df_range["algo"].tolist(), df_range["user_id"].tolist())
     mask = [p in ids for p in pairs]
@@ -1734,7 +1721,6 @@ def _get_filtered_df(df: pd.DataFrame, form_data) -> tuple[pd.DataFrame, str, di
     brokers = form_data.getlist('brokers')
     algos = form_data.getlist('algos')
     servers = form_data.getlist('servers')
-    qs_filter = form_data.get('qs_filter') == 'on'
 
     # Apply filters
     if user_ids:
@@ -1832,7 +1818,8 @@ def process():
 
     try:
         df = load_csv(raw)
-    except (pd.errors.EmptyDataError, UnicodeDecodeError, ValueError, OSError) as e:
+    # EmptyDataError and UnicodeDecodeError are both subclasses of ValueError.
+    except (ValueError, OSError) as e:
         return _page(error=f"Could not read CSV: {e}", **opts_ctx)
 
     # Get filter values for display
@@ -1905,7 +1892,7 @@ def process():
 
     # Check if we have a cached filtered dataframe from Apply Filters
     if data_token in _FILTER_CACHE:
-        cached_df, filter_state = _FILTER_CACHE[data_token]
+        cached_df, _ = _FILTER_CACHE[data_token]
         # Use the cached filtered dataframe
         df = cached_df
         # Get filter summary
@@ -1968,7 +1955,7 @@ def process():
         reports.append({
             "key": key, "label": label, "icon": icon, "count": len(rl),
             "token": token,
-            "summary_html": _render_summary(rl) if not rl.empty else "",
+            "summary_html": "" if rl.empty else _render_summary(rl),
             "month_html": _month_summary_html(build_month_summary(raw_scope, pos_map)),
             "alloc_report_html": _alloc_report_html(compute_alloc_report(rl)),
             "blocks": build_detail_blocks(rl),
