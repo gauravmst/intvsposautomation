@@ -42,6 +42,50 @@ def dte_numbers(value) -> list[int]:
         return []
     return [int(n) for n in DTE_NUM_RE.findall(str(value))]
 
+
+def dte_stage(value):
+    """A row's cycle stage: its smallest DTE ("1DTE_3DTE" -> 1), None when no DTE."""
+    return min(dte_numbers(value), default=None)
+
+
+# How far after a leg's date the next expiry day may be when snapping (see _snap_to_expiry).
+EXPIRY_SNAP_DAYS = 7
+
+
+def zero_dte_days(df: pd.DataFrame) -> set:
+    """The market's real expiry days: every date that has a 0DTE row in ``df``."""
+    if df.empty or "dte" not in df.columns:
+        return set()
+    stage = df["dte"].map(dte_stage)
+    return set(df.loc[stage == 0, "date"].dropna().dt.normalize())
+
+
+def _snap_to_expiry(day: pd.Series, stage: pd.Series, exp: pd.Series,
+                    expiry_days: set) -> pd.Series:
+    """Move legs whose ``date + DTE`` is not a real expiry day onto the next expiry day.
+
+    Holiday case: Tue 24-Nov was a holiday, so the expiry moved to Mon 23-Nov and
+    Fri 20-Nov was tagged 1DTE.  ``date + DTE`` gives Sat 21-Nov, which is not an
+    expiry day, so the Friday leg would end up in a cycle of its own.  Such a leg
+    belongs to the first expiry day after its date (Mon 23-Nov), as long as that
+    day is within EXPIRY_SNAP_DAYS.  Legs that already land on an expiry day, i.e.
+    every normal week, are not touched.
+    """
+    if not expiry_days:
+        return exp
+    cal = pd.DatetimeIndex(sorted(expiry_days))
+    need = (stage > 0) & day.notna() & ~exp.isin(cal)
+    if not need.any():
+        return exp
+    d = day[need]
+    i = cal.searchsorted(d, side="right")              # first expiry day after the leg
+    found = pd.Series(i < len(cal), index=d.index)
+    nxt = pd.Series(cal[i.clip(max=len(cal) - 1)], index=d.index)
+    use = found & (nxt > d) & (nxt - d <= pd.Timedelta(days=EXPIRY_SNAP_DAYS))
+    exp = exp.copy()
+    exp.loc[use[use].index] = nxt[use]
+    return exp
+
 # Special accounts whose user_id starts with 0 (the leading zero can get lost).
 _CANONICAL_USER_IDS = {
     "06954037": "06954037", "6954037": "06954037",
@@ -79,6 +123,16 @@ def uid_key(value) -> str:
     return normalize_target_user_id(s)
 
 
+# These user_ids are always intraday, whatever the algo, positional file or DTE says.
+# This beats ALWAYS_POS_ALGOS, and their cycles are never re-priced at 0DTE.
+ALWAYS_INT_USERS = {"AM022"}
+
+
+def is_int_user(uid) -> bool:
+    """True for a user_id in ALWAYS_INT_USERS (case-insensitive)."""
+    return uid_key(uid).upper() in ALWAYS_INT_USERS
+
+
 def load_positional_file(file_bytes: bytes) -> dict[str, set]:
     """Read the 'Positional Algos Data' workbook -> {user_id: {dates it ran positional}}.
 
@@ -102,13 +156,18 @@ def load_positional_file(file_bytes: bytes) -> dict[str, set]:
     return pos
 
 
-def apply_final_allocation(df: pd.DataFrame, pos_map: dict | None) -> tuple[pd.DataFrame, dict]:
+def apply_final_allocation(df: pd.DataFrame, pos_map: dict | None,
+                           expiry_days: set | None = None) -> tuple[pd.DataFrame, dict]:
     """Group rows into positional cycles, re-denominate them at the 0DTE allocation.
 
     A cycle is one user + algo + expiry: NF runs 4DTE -> 1DTE -> 0DTE, SX runs
     1DTE -> 0DTE.  A leg's expiry is ``date + DTE`` (Fri 4DTE and Mon 1DTE both land
     on Tuesday; Wed 1DTE lands on Thursday), so NF and SX cycles never mix, even for
-    a user stopped out before 0DTE.  A cycle is positional when its algo is in
+    a user stopped out before 0DTE.  When a holiday moves the expiry (e.g. Tue
+    24-Nov -> Mon 23-Nov, Fri 20-Nov tagged 1DTE), ``date + DTE`` misses the real
+    expiry day and the leg is snapped onto it (_snap_to_expiry).  ``expiry_days``
+    is the set of real expiry days (zero_dte_days of the full, unfiltered data);
+    when omitted it is taken from ``df``.  A cycle is positional when its algo is in
     ALWAYS_POS_ALGOS or the positional file lists the user on any of its dates;
     everyone else keeps their allocation.
 
@@ -126,16 +185,21 @@ def apply_final_allocation(df: pd.DataFrame, pos_map: dict | None) -> tuple[pd.D
         return df, stats
 
     day = df["date"].dt.normalize()
-    stage = df["dte"].map(lambda v: min(dte_numbers(v), default=None))
+    stage = df["dte"].map(dte_stage)
+    exp = day + pd.to_timedelta(stage.fillna(-1e6), unit="D")
+    if expiry_days is None:
+        expiry_days = zero_dte_days(df)
+    exp = _snap_to_expiry(day, stage, exp, expiry_days)
     work = pd.DataFrame({
         "algo": df["algo"],
         "uid": df["user_id"].map(uid_key),
-        "exp": day + pd.to_timedelta(stage.fillna(-1e6), unit="D"),
+        "exp": exp,
         "date": day,
         "is0": stage == 0,
         "alloc": df["allocation"],
     }, index=df.index)
-    work["pos"] = [is_pos_algo(a) or (pd.notna(d) and d.date() in pos_map.get(u, ()))
+    work["pos"] = [not is_int_user(u)
+                   and (is_pos_algo(a) or (pd.notna(d) and d.date() in pos_map.get(u, ())))
                    for a, d, u in zip(work["algo"], work["date"], work["uid"])]
     work = work[stage.notna() & day.notna()]
 
@@ -190,7 +254,7 @@ def load_csv(file_bytes: bytes) -> pd.DataFrame:
 def build_account_rollup(df: pd.DataFrame, pos_map: dict | None = None) -> pd.DataFrame:
     """One row per (algo, user_id): classification + aggregated numbers.
 
-    Algos in ALWAYS_POS_ALGOS are POS.  For the others, with ``pos_map`` (from load_positional_file) an account is POS when its user
+    Users in ALWAYS_INT_USERS are INT.  Algos in ALWAYS_POS_ALGOS are POS.  For the others, with ``pos_map`` (from load_positional_file) an account is POS when its user
     id appears in the positional file on any date it traded in ``df``; otherwise
     INT.  Without it, the DTE-based classify_type rule is used.
     """
@@ -206,7 +270,9 @@ def build_account_rollup(df: pd.DataFrame, pos_map: dict | None = None) -> pd.Da
     user_days = (df_sorted.dropna(subset=["date"])
                  .groupby("user_id")["date"].nunique().to_dict())
     for (algo, uid), g in df_sorted.groupby(["algo", "user_id"], sort=False):
-        if is_pos_algo(algo):
+        if is_int_user(uid):
+            acct_type = "INT"
+        elif is_pos_algo(algo):
             acct_type = "POS"
         elif pos_map is None:
             acct_type = classify_type(g["dte"])
@@ -1890,6 +1956,10 @@ def process():
     if df["date"].notna().sum() == 0:
         return _page(error="Could not parse the 'date' column.", **opts_ctx)
 
+    # Real expiry days come from the FULL data, so a filter that hides other
+    # users' 0DTE rows cannot hide a holiday-shifted expiry day.
+    expiry_days = zero_dte_days(df)
+
     # Check if we have a cached filtered dataframe from Apply Filters
     if data_token in _FILTER_CACHE:
         cached_df, _ = _FILTER_CACHE[data_token]
@@ -1903,7 +1973,7 @@ def process():
 
     # Whole cycles are re-denominated at their 0DTE allocation BEFORE the date
     # range cut, so a range that starts on the 1DTE leg still sees the 0DTE row.
-    df, alloc_stats = apply_final_allocation(df, pos_map)
+    df, alloc_stats = apply_final_allocation(df, pos_map, expiry_days)
     calc_notice = (f"✓ 0DTE allocation applied to {alloc_stats['rows_changed']:,} leg rows "
                    f"across {alloc_stats['cycles']:,} positional cycles"
                    + (f" ({alloc_stats['no_zero_dte']:,} never reached 0DTE — last leg's "

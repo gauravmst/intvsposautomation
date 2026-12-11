@@ -32,7 +32,9 @@ Example: User A ne Algo 1 pe 3 din trade kiya, allocation 50,000 / 50,000 / 80,0
 
 Ek "account" matlab **ek user + ek algo**. Agar user 2 algo chalata hai to woh 2 alag account hain, aur dono ka type alag ho sakta hai.
 
-**Rule 1 — Algo 19, 27, 29 hamesha POS.** Kuch bhi ho, yeh POS hi rahenge.
+**Rule 0 — User AM022 hamesha INT.** Yeh sabse pehle check hota hai. Algo kuch bhi ho (19/27/29 bhi), DTE kuch bhi ho, positional file mein naam ho ya na ho — AM022 ka har account INT. Uski cycles ka allocation bhi 0DTE pe re-price nahi hota (section 4). Aur aise users jodne ho to code mein `ALWAYS_INT_USERS` set mein ID daal do.
+
+**Rule 1 — Algo 19, 27, 29 hamesha POS.** Kuch bhi ho, yeh POS hi rahenge (Rule 0 wale users ko chhod ke).
 
 **Rule 2 — Positional file nahi di (DTE wala rule).** Account ki saari rows dekho. Agar ek bhi row mein 0 ke alawa koi DTE aaya (1DTE, 4DTE, 1DTE_3DTE…) to account **POS**. Agar sirf 0DTE hi hai to **INT**.
 
@@ -77,6 +79,18 @@ Teeno ki expiry 29-Sep hai, to teeno ek cycle hain. 0DTE ka allocation 2,00,000 
 Fri 4DTE  allocation 1,00,000  →  1,20,000
 Mon 1DTE  allocation 1,20,000  →  1,20,000   (yahi last leg hai, 0DTE nahi aaya)
 ```
+
+**Holiday wala case (expiry shift):** Kabhi expiry din holiday hota hai to expiry ek din pehle aa jaati hai. Jaise Tue 24-Nov holiday tha, expiry Mon 23-Nov ho gayi, aur data mein Fri 20-Nov ko "1DTE" likha aata hai (4DTE nahi). Ab date + DTE = 20 + 1 = **Sat 21-Nov** — yeh koi expiry din hai hi nahi, to Friday wali row akeli cycle ban jaati thi aur Monday ka 0DTE alag. Result: Monday sab INT dikhte the aur Friday ko 0DTE allocation nahi milta tha.
+
+Fix: code pehle poore data se **asli expiry din** nikalta hai (jis date pe 0DTE rows hain: 17-Nov, 19-Nov, 23-Nov …). Agar kisi leg ka date + DTE in asli expiry dino mein nahi aata, to usko **uske baad wale pehle expiry din** pe le jaate hain (max 7 din aage tak).
+
+```
+Fri 20-Nov  1DTE   20 + 1 = Sat 21-Nov  ✗ expiry din nahi  →  agla expiry din = Mon 23-Nov
+Mon 23-Nov  0DTE   23 + 0 = Mon 23-Nov  ✔
+→ dono ek cycle "201126-231126", Monday bhi POS, Friday ko Monday ka allocation
+```
+
+Normal hafte mein date + DTE already sahi expiry din pe aata hai, to wahan kuch nahi badalta. Asli expiry din hamesha **poore CSV** se lete hain (filter se pehle), taaki filter lagane se kisi aur user ki 0DTE row chhup jaaye to bhi expiry din pata rahe.
 
 **Kaun si cycle positional hai:** agar cycle ki kisi bhi row pe user positional file mein hai (ya algo 19/27/29 hai), to **poori cycle** positional hai. Isliye agar 0DTE wala din agle mahine mein chala gaya (30-Sep 1DTE → 1-Oct 0DTE), to 1-Oct wali row bhi POS hi rahegi.
 
